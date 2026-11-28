@@ -1,0 +1,629 @@
+BUDCAD — TASK_20 ВХОДЫ (выжимка из r57) v2 — для этапа 4 «KernelV2»
+Извлечено ассистентом-сборщиком 29.11.2026 из «Код BUDCAD 57.txt»
+(3 585 785 Б, sha1 fc08c42226f5dab6bcb749dc48774d9a96214c7f).
+
+СОСТАВ v2:
+ 1. BUDcad_2.2/SimulationKernel.cs — ЦЕЛИКОМ (ISimulationKernel, SimContext, KernelFactory, DefaultKernel="V1").
+ 2. BUDcad_2.2.Tests/R57KernelEditorTests.cs — ЦЕЛИКОМ (эталоны ядра V1).
+ 3. BUDcad_2.2/BUDcad_2.2.csproj, BUDcad_2.2.Tests/BUDcad_2.2.Tests.csproj, BUDcadMethodEditor/BUDcadMethodEditor.csproj.
+ 4. HydraulicEngine.cs (200 766 симв., в выжимку НЕ входит целиком): вырезаны ЦЕЛИКОМ
+    классы NetworkSpec и NetworkDynState (это и есть типы адаптера) + фрагмент вокруг KernelFactory
+    (точка вызова ядра).
+ 5. ПРИМЕЧАНИЕ про HybRhsKit: отдельного файла HybRhsKit.cs НЕ СУЩЕСТВУЕТ — public static class
+    HybRhsKit («простые правые части для тестов/прототипов») лежит ВНУТРИ пакета TASK_12
+    (HybEventKit.cs). В формулировке TASK_20 «NetworkSpec/NetworkDynState (HybRhsKit)» уточнение:
+    типы NetworkSpec/NetworkDynState определены в r57 HydraulicEngine.cs; HybRhsKit — тестовые
+    RHS из пакета. Адаптер строится: HydraulicEngine.NetworkSpec/NetworkDynState ↔ SimContext.
+Пакет TASK_12 выложен на ГВР отдельным файлом (оригинальное имя, sha1
+6eb66a9a467a70d972a28bc1ed4e51f6adb3d75a, 360 116 Б) — HybEventKit.cs, SparseKit2.cs,
+PhaseNozzleKit.cs, HenSynthesis.cs, SchemeLinter.cs, SceneCalibrator.cs + 5 файлов тестов.
+
+
+=== ФАЙЛ: BUDcad_2.2/SimulationKernel.cs ===
+
+// ============================================================================
+// BUDcad 2.2 — SimulationKernel.cs
+// R57-7 (ТЗ-Блок 2, «сменяемое расчётное ядро»): этапы 1–3 из пяти по плану ТЗ.
+//  (1) Интерфейс ISimulationKernel (Solve(состояние) → результат) и фабрика ядер;
+//      выбор ядра — настройкой программы (HydraulicSettings.KernelName, по умолчанию «V1»).
+//  (2) Ядро V1 — ТОНКАЯ ОБЁРТКА текущего решателя (HydraulicEngine.SolveCore) с НУЛЕВЫМИ
+//      правками логики: результат идентичен прямому вызову по построению (эталон R57-F).
+//  (3) Состояние расчёта вынесено в отдельный объект SimContext ВНЕ ядра: спецификация,
+//      настройки, объекты сцены, состояние симуляции, начальные приближения и живой слой.
+//  Этапы (4) ядро V2 — SparseKit2 (разреженные матрицы), BDF (12/125, 10/273),
+//  Гилберт–Пирлс из пакета TASK_12 — и (5) A/B-регрессия (прогон эталонной серии на V1
+//  и V2, сверка по каждому эталону, полный пакет в обоих режимах) выполняются ОТДЕЛЬНЫМ
+//  заданием: реализация V2 не входит в текстовую сборку (нет исходников пакета в ГВР).
+//  Заглушка выбора «V2» честно сообщает о статусе (NotSupportedException), не ломая
+//  существующие проекты.
+// ============================================================================
+using System;
+using System.Collections.Generic;
+
+namespace TechScheme
+{
+    /// <summary>R57-7 (этап 3): состояние расчёта вне ядра. Ядро получает ВСЁ через контекст
+    /// и не хранит собственного состояния — это позволяет держать оба ядра одновременно
+    /// и сравнивать их на одних входах (этап 5, A/B-регрессия).</summary>
+    public sealed class SimContext
+    {
+        /// <summary>Спецификация сети (узлы/рёбра, границы, ёмкостные члены).</summary>
+        public NetworkSpec Spec { get; set; }
+        /// <summary>Настройки расчёта (в т.ч. TimeStepSeconds, SimMode, DynamicCapacity).</summary>
+        public HydraulicSettings Settings { get; set; }
+        /// <summary>Объекты сцены (для пост-обработки решателя: ячейки, ТО, печи).</summary>
+        public List<SceneObject> Objects { get; set; }
+        /// <summary>Состояние симуляции (переживает тики; null — стационарный расчёт).</summary>
+        public SimulationState State { get; set; }
+        /// <summary>Начальные приближения давлений (бар, глобальные индексы spec.Nodes).</summary>
+        public double[] InitPBar { get; set; }
+        /// <summary>Начальные приближения расходов (м³/с, глобальные индексы spec.Edges).</summary>
+        public double[] InitQ { get; set; }
+        /// <summary>Живой слой динамики сети (R, флаги закрытия, инвентарь труб).</summary>
+        public NetworkDynState Dyn { get; set; }
+    }
+
+    /// <summary>R57-7 (этап 1): сменяемое расчётное ядро. Реализация решает сеть по контексту
+    /// и возвращает результат. Ядро НЕ мутирует контекст (кроме разрешённых полей результата).</summary>
+    public interface ISimulationKernel
+    {
+        /// <summary>Короткое имя ядра («V1», «V2») — для настроек, журнала и A/B-сверки.</summary>
+        string Name { get; }
+        /// <summary>Решить сеть. Solve(состояние) → результат.</summary>
+        HydraulicResult Solve(SimContext ctx);
+    }
+
+    /// <summary>R57-7 (этап 2): ядро V1 — тонкая обёртка текущего решателя.
+    /// НУЛЕВЫЕ правки логики: единственный оператор — вызов HydraulicEngine.SolveCore.
+    /// Идентичность результатов прямому вызову фиксируется эталоном R57-F (A/B-прогон).</summary>
+    public sealed class KernelV1 : ISimulationKernel
+    {
+        public string Name => "V1";
+        public HydraulicResult Solve(SimContext ctx)
+        {
+            if (ctx == null) throw new ArgumentNullException(nameof(ctx));
+            return HydraulicEngine.SolveCore(ctx.Spec, ctx.Settings, ctx.Objects, ctx.State, ctx.InitPBar, ctx.InitQ, ctx.Dyn);
+        }
+    }
+
+    /// <summary>R57-7 (этап 1): фабрика ядер. Выбор — HydraulicSettings.KernelName
+    /// («V1» — по умолчанию; «V2» — после реализации этапа 4).</summary>
+    public static class KernelFactory
+    {
+        public const string DefaultKernel = "V1";
+
+        /// <summary>Создать ядро по имени. Пустое/null имя — V1 (поведение по умолчанию).</summary>
+        public static ISimulationKernel Create(string name)
+        {
+            if (string.IsNullOrEmpty(name) || string.Equals(name, "V1", StringComparison.OrdinalIgnoreCase))
+                return new KernelV1();
+            if (string.Equals(name, "V2", StringComparison.OrdinalIgnoreCase))
+                throw new NotSupportedException(
+                    "Расчётное ядро «V2» (SparseKit2/BDF/Гилберт–Пирлс) не входит в текущую сборку — этап 4 плана ТЗ. " +
+                    "Доступно ядро «V1». Следите за журналом сборок.");
+            throw new NotSupportedException($"Расчётное ядро «{name}» не найдено. Доступно: V1.");
+        }
+
+        /// <summary>Список доступных имён ядер (для настроек/UI).</summary>
+        public static string[] Available => new[] { "V1" };
+    }
+}
+// ==============================================================================
+
+=== ФАЙЛ: BUDcad_2.2.Tests/R57KernelEditorTests.cs ===
+
+// R57 (ТЗ-Блок 2, крупные линии): эталоны сменяемого ядра и редактора.
+//  • R57-F: ядро V1 — тонкая обёртка решателя: ПОБИТОВАЯ идентичность результатов
+//    прямому вызову HydraulicEngine.Solve (гаранция этапа 2);
+//  • R57-G: копия одной ёмкости (новые Id, сдвиг, имя-копия);
+//  • R57-H: копия связной группы (связи переносятся только внутри выделения);
+//  • R57-I: вставка между «вкладками» (общий статический буфер);
+//  • R57-J: отмена на каждом шаге (add / delete / move / paste) + заморозка стека
+//    на время симуляции + лимит истории 50.
+// ==============================================================================
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using TechScheme;
+using Xunit;
+
+namespace TechScheme.Tests
+{
+    public class R57KernelEditorTests
+    {
+        private static HydraulicSettings S() => new HydraulicSettings
+        {
+            MaxIterations = 300, Tolerance = 1e-9, RelaxationFactor = 1.0, MinPressureBar = 0.001,
+            SimMode = true, DynamicCapacity = true, TimeStepSeconds = 1.0
+        };
+        private static int IdxOf(string n)
+        {
+            if (ComponentLibrary.Items.Count == 0) ComponentLibrary.Load();
+            return ComponentLibrary.Items.FindIndex(c => string.Equals((c.Name ?? "").Trim(), n, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // ---------- R57-F: ядро V1 идентично прямому вызову ----------
+        [Fact]
+        public void R57_F_KernelV1_IdenticalToDirectCall()
+        {
+            Assert.Equal("V1", KernelFactory.Create(null).Name);
+            Assert.Equal("V1", KernelFactory.Create("").Name);
+            Assert.Equal("V1", KernelFactory.Create("V1").Name);
+            Assert.Throws<NotSupportedException>(() => KernelFactory.Create("V2")); // этап 4 — не входит в r57
+            Assert.Throws<NotSupportedException>(() => KernelFactory.Create("V9"));
+
+            if (ComponentLibrary.Items.Count == 0) ComponentLibrary.Load();
+            int iw = IdxOf("Вода");
+            var kt1 = new SceneObject { Kind = ObjectKind.TerminalPoint, Name = "КТ-F1", Pressure = 5.0, Temperature = 25.0 };
+            kt1.Composition[iw] = 1.0; kt1.EnsureDefaultNozzles();
+            var kt2 = new SceneObject { Kind = ObjectKind.TerminalPoint, Name = "КТ-F2", Pressure = 1.0, Temperature = 25.0 };
+            kt2.EnsureDefaultNozzles();
+            var objs = new List<SceneObject> { kt1, kt2 };
+            var conns = new List<SceneConnection> { new SceneConnection { Name = "П-F", FromId = kt1.Id, ToId = kt2.Id, FromPort = "main", ToPort = "main", Diameter = 0.1, Length = 10.0, FrictionFactor = 0.02, Branches = new List<ArmatureBranch>() } };
+            // Спецификация сети — один раз на оба прогона (одинаковые входы)
+            var probe = new HydraulicResult();
+            var spec = HydraulicEngine.BuildNetwork(objs, conns, S(), probe);
+            Assert.True(probe.Errors.Count == 0, "ошибки валидации: " + string.Join("; ", probe.Errors));
+
+            var settings = S();
+            // Путь А — ядро V1 через контекст
+            var ctx = new SimContext { Spec = spec, Settings = settings, Objects = objs, State = null, InitPBar = null, InitQ = null, Dyn = null };
+            var resKernel = new KernelV1().Solve(ctx);
+            // Путь Б — прямой вызов (публичный API HydraulicEngine.Solve)
+            var resDirect = HydraulicEngine.Solve(spec, settings, objs, null, null);
+
+            Assert.NotNull(resKernel);
+            Assert.Equal(resDirect.Nodes.Count, resKernel.Nodes.Count);
+            Assert.Equal(resDirect.Edges.Count, resKernel.Edges.Count);
+            for (int i = 0; i < resDirect.Nodes.Count; i++)
+            {
+                Assert.Equal(resDirect.Nodes[i].Key, resKernel.Nodes[i].Key);
+                Assert.Equal(resDirect.Nodes[i].Pressure, resKernel.Nodes[i].Pressure, 12); // побитовая близость (double)
+            }
+            for (int i = 0; i < resDirect.Edges.Count; i++)
+            {
+                Assert.Equal(resDirect.Edges[i].ConnId, resKernel.Edges[i].ConnId);
+                Assert.Equal(resDirect.Edges[i].Q, resKernel.Edges[i].Q, 15);
+            }
+            Assert.Equal(resDirect.Converged, resKernel.Converged);
+            Assert.Equal(resDirect.Iterations, resKernel.Iterations);
+        }
+
+        // ---------- Сцена для редактора: 2 ёмкости + связь ----------
+        private static (List<SceneObject> objs, List<SceneConnection> conns, SceneObject a, SceneObject b) Scene2()
+        {
+            var a = new SceneObject { Kind = ObjectKind.Tank, Name = "Е-1", X = 100, Y = 100, VesselDiameter = 1.5, HeightOverride = 4.0f, LiquidLevel = 0.5, GasPressure = 1.5 };
+            a.EnsureDefaultNozzles();
+            var b = new SceneObject { Kind = ObjectKind.Tank, Name = "Е-2", X = 400, Y = 100, VesselDiameter = 2.0, HeightOverride = 5.0f, LiquidLevel = 0.3, GasPressure = 1.0 };
+            b.EnsureDefaultNozzles();
+            var c = new SceneConnection { Name = "П-1", Id = 9001, FromId = a.Id, ToId = b.Id, FromPort = "main", ToPort = "main", Diameter = 0.1, Length = 10.0 };
+            return (new List<SceneObject> { a, b }, new List<SceneConnection> { c }, a, b);
+        }
+
+        // ---------- R57-G: копия одной ёмкости ----------
+        [Fact]
+        public void R57_G_CopySingleTank()
+        {
+            var (objs, conns, a, b) = Scene2();
+            int copied = SceneClipboard.Copy(objs, conns, new[] { a.Id });
+            Assert.Equal(1, copied);
+            Assert.True(SceneClipboard.HasContent);
+            var pasted = SceneClipboard.Paste(objs, nextId: 5000, dx: 50, dy: 60);
+            Assert.Single(pasted.Objects);
+            var copy = pasted.Objects[0];
+            Assert.NotEqual(a.Id, copy.Id);                    // новый уникальный Id
+            Assert.Equal(150, copy.X, 0);                      // сдвиг применён
+            Assert.Equal(160, copy.Y, 0);
+            Assert.Contains("копия", copy.Name);                // имя помечено
+            Assert.Empty(pasted.Connections);                   // связей внутри выделения из 1 объекта нет
+        }
+
+        // ---------- R57-H: копия связной группы ----------
+        [Fact]
+        public void R57_H_CopyConnectedGroup()
+        {
+            var (objs, conns, a, b) = Scene2();
+            int copied = SceneClipboard.Copy(objs, conns, new[] { a.Id, b.Id }); // оба + связь между ними
+            Assert.Equal(2, copied);
+            var pasted = SceneClipboard.Paste(objs, nextId: 5100, dx: 200, dy: 0);
+            Assert.Equal(2, pasted.Objects.Count);
+            Assert.Single(pasted.Connections);                  // связь перенесена
+            var c = pasted.Connections[0];
+            var ids = pasted.Objects.Select(o => o.Id).ToHashSet();
+            Assert.Contains(c.FromId, ids);                     // связь указывает на КОПИИ (новые Id)
+            Assert.Contains(c.ToId, ids);
+            // исходные объекты не тронуты
+            Assert.Equal(2, objs.Count);
+            Assert.Equal(100, a.X, 0);
+        }
+
+        // ---------- R57-I: вставка между «вкладками» (общий буфер) ----------
+        [Fact]
+        public void R57_I_PasteBetweenTabs()
+        {
+            var (objs1, conns1, a1, _) = Scene2();
+            SceneClipboard.Copy(objs1, conns1, new[] { a1.Id });
+            // «другая вкладка» — независимые списки (другая сцена)
+            var (objs2, _, x2, _) = Scene2();
+            var pasted = SceneClipboard.Paste(objs2, nextId: 5200, dx: 0, dy: 0);
+            Assert.Single(pasted.Objects);
+            Assert.DoesNotContain(pasted.Objects[0].Id, objs2.Select(o => o.Id)); // не конфликтует с Id вкладки
+            Assert.NotEqual(x2.Id, pasted.Objects[0].Id);
+        }
+
+        // ---------- R57-J: отмена на каждом шаге + заморозка + лимит ----------
+        [Fact]
+        public void R57_J_UndoRedoEveryStep_Freeze_Limit()
+        {
+            var (objs, conns, a, b) = Scene2();
+            var stack = new UndoStack();
+            // (1) добавление объекта
+            var newObj = new SceneObject { Kind = ObjectKind.Node, Name = "Узел-J", X = 0, Y = 0 };
+            var cmdAdd = new AddObjectCommand(newObj, objs);
+            stack.Push(cmdAdd); cmdAdd.Redo();                 // запись ДО мутации, затем мутация
+            Assert.Equal(3, objs.Count);
+            Assert.True(stack.Undo());
+            Assert.Equal(2, objs.Count);
+            Assert.True(stack.Redo());
+            Assert.Equal(3, objs.Count);
+            // (2) перемещение
+            var cmdMove = new MoveObjectsCommand(new List<SceneObject> { a }, 25f, -10f);
+            stack.Push(cmdMove); cmdMove.Redo();
+            Assert.Equal(125, a.X, 0);
+            stack.Undo();
+            Assert.Equal(100, a.X, 0);
+            // (3) удаление (вместе со связью)
+            var cmdDel = new DeleteObjectsCommand(new List<SceneObject> { b }, objs, conns);
+            stack.Push(cmdDel); cmdDel.Redo();
+            Assert.Equal(2, objs.Count); Assert.Empty(conns);  // связь a-b удалена вместе с b
+            stack.Undo();
+            Assert.Equal(3, objs.Count); Assert.Single(conns); // связь вернулась
+            // (4) вставка (paste → AddObjectCommand на каждый объект)
+            SceneClipboard.Copy(objs, conns, new[] { a.Id });
+            var pasted = SceneClipboard.Paste(objs, nextId: 5300, dx: 10, dy: 10);
+            var pasteCmds = new List<IEditCommand>();
+            foreach (var po in pasted.Objects) { var cmd = new AddObjectCommand(po, objs); stack.Push(cmd); cmd.Redo(); pasteCmds.Add(cmd); }
+            int countAfterPaste = objs.Count;
+            foreach (var _ in pasteCmds) stack.Undo();         // отмена вставки на каждом шаге
+            Assert.Equal(3, objs.Count);                       // вставленное убрано
+            // (5) заморозка на время симуляции
+            stack.Frozen = true;
+            var frozenObj = new SceneObject { Kind = ObjectKind.Node, Name = "Узел-Заморозка" };
+            var cmdFrozen = new AddObjectCommand(frozenObj, objs);
+            stack.Push(cmdFrozen); cmdFrozen.Redo();           // Push игнорируется (заморозка)
+            Assert.False(stack.CanUndo);
+            Assert.False(stack.Undo());
+            stack.Frozen = false;
+            // (6) лимит истории 50
+            for (int i = 0; i < 80; i++)
+            {
+                var o = new SceneObject { Kind = ObjectKind.Node, Name = "N" + i };
+                var cmd = new AddObjectCommand(o, objs);
+                stack.Push(cmd); cmd.Redo();
+            }
+            Assert.Equal(50, stack.UndoCount);                 // вытеснение наименее давних
+            // (7) новая правка стирает ветку redo
+            Assert.True(stack.RedoCount > 0 || stack.Undo());  // после отмены есть redo…
+            stack.Undo();
+            if (stack.RedoCount > 0)
+            {
+                var o2 = new SceneObject { Kind = ObjectKind.Node, Name = "N-новая" };
+                var cmd2 = new AddObjectCommand(o2, objs);
+                stack.Push(cmd2); cmd2.Redo();
+                Assert.Equal(0, stack.RedoCount);              // ветка redo стёрта
+            }
+        }
+    }
+}
+
+
+=== ФАЙЛ: BUDcad_2.2/BUDcad_2.2.csproj ===
+
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <RootNamespace>TechScheme</RootNamespace>
+    <AssemblyName>BUDcad_2.2</AssemblyName>
+    <Version>2.3.55</Version>
+    <AssemblyVersion>2.2.0.0</AssemblyVersion>
+    <FileVersion>2.2.0.0</FileVersion>
+    <LangVersion>latest</LangVersion>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ScottPlot.WinForms" Version="5.0.56" />
+    <PackageReference Include="OPCFoundation.NetStandard.Opc.Ua" Version="1.4.372.107" />
+    <PackageReference Include="OPCFoundation.NetStandard.Opc.Ua.Client" Version="1.4.372.107" />
+    <PackageReference Include="NModbus" Version="3.0.83" />
+    <PackageReference Include="NModbus.Serial" Version="3.0.83" />
+    <PackageReference Include="System.IO.Ports" Version="8.0.0" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.33" />
+    <!-- v2.3-w10: опциональный рендер-бэкенд SkiaSharp (экспорт PNG векторной цепочки) -->
+    <PackageReference Include="SkiaSharp" Version="3.119.4" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="3.119.4" />
+  </ItemGroup>
+
+</Project>
+
+
+=== ФАЙЛ: BUDcad_2.2.Tests/BUDcad_2.2.Tests.csproj ===
+
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <IsPackable>false</IsPackable>
+    <AssemblyName>BUDcad_2.2.Tests</AssemblyName>
+    <RootNamespace>TechScheme.Tests</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);TESTS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+        <Compile Include="R34AnalyticTests.cs" />
+        <Compile Include="R35AnalyticTests.cs" />
+        <Compile Include="BMethodTests.cs" />
+    <Compile Include="OfflineGuardTests.cs" />
+    <Compile Include="V22V3_ThemeTests.cs" />
+    <Compile Include="V22V4_GradientsTests.cs" />
+    <Compile Include="V22V5_FlowTests.cs" />
+    <Compile Include="V23W12_DimaFixTests.cs" />
+    <Compile Include="V23W12_AnomFix.cs" />
+    <Compile Include="V23W13_TankFixTests.cs" />
+    <Compile Include="V23W14_FurnaceDiagTests.cs" />
+    <Compile Include="W15HxSemanticsTests.cs" />
+    <Compile Include="W17StagPressureTests.cs" />
+    <Compile Include="W18StagDampingAirClampTests.cs" />
+    <Compile Include="V22V6_AnalyticsTests.cs" />
+    <Compile Include="V22V7_ZoomTests.cs" />
+    <Compile Include="V22V8_SpriteTests.cs" />
+    <Compile Include="V23W1_FormThemeTests.cs" />
+    <Compile Include="V23W2_UiPolishTests.cs" />
+    <Compile Include="V23W3_GlowTests.cs" />
+    <Compile Include="V23W4_MiniMapTests.cs" />
+    <Compile Include="V23W40_FormKitTests.cs" />
+    <Compile Include="V23W5_TileTests.cs" />
+    <Compile Include="V23W6_SwatchTests.cs" />
+    <Compile Include="V23W7_IconTests.cs" />
+    <Compile Include="V23W8_StatusTests.cs" />
+    <Compile Include="V23W9_ExportTests.cs" />
+    <Compile Include="V23W10_SkiaTests.cs" />
+    <Compile Include="V23W11_MainWindowTests.cs" />
+    <Compile Include="V22V1_ThemeTests.cs" />
+    <Compile Include="ColumnEngineTests.cs" />
+    <Compile Include="TerminalTests.cs" />
+    <Compile Include="FittingListTests.cs" />
+    <Compile Include="FlashModelTests.cs" />
+    <Compile Include="FlashEtalonV55Tests.cs" />
+    <Compile Include="FlashEtalonV54Tests.cs" />
+    <Compile Include="FurnaceCloneTests.cs" />
+    <Compile Include="FurnaceHeatTests.cs" />
+    <Compile Include="GgaSolverTests.cs" />
+    <Compile Include="HeatLossTests.cs" />
+    <Compile Include="PipeInventoryTests.cs" />
+    <Compile Include="Sprint1InterfaceTests.cs" />
+    <Compile Include="Sprint2ConservatismTests.cs" />
+    <Compile Include="AuditFixProbeTests.cs" />
+    <Compile Include="IntegrationProbeTests.cs" />
+    <Compile Include="IntegrationProbeV45Tests.cs" />
+    <Compile Include="IntegrationProbeV46Tests.cs" />
+    <Compile Include="IntegrationProbeV47Tests.cs" />
+    <Compile Include="IntegrationProbeV48Tests.cs" />
+    <Compile Include="IntegrationProbeV49Tests.cs" />
+    <Compile Include="IntegrationProbeV50Tests.cs" />
+    <Compile Include="IntegrationProbeV51Tests.cs" />
+    <Compile Include="IntegrationProbeV52Tests.cs" />
+    <Compile Include="IntegrationProbeV53Tests.cs" />
+    <Compile Include="IntegrationProbeV552Tests.cs" />
+    <Compile Include="IntegrationProbeV553Tests.cs" />
+    <Compile Include="IntegrationProbeV554Tests.cs" />
+    <Compile Include="IntegrationProbeV555Tests.cs" />
+    <Compile Include="IntegrationProbeV556Tests.cs" Condition="$(OS)==Windows_NT" />
+    <Compile Include="IntegrationProbeV557Tests.cs" />
+    <Compile Include="IntegrationProbeV558Tests.cs" />
+    <Compile Include="IntegrationProbeV559Tests.cs" />
+    <Compile Include="IntegrationProbeV5510Tests.cs" />
+    <Compile Include="IntegrationProbeV5511Tests.cs" />
+    <Compile Include="IntegrationProbeV5512Tests.cs" />
+    <Compile Include="IntegrationProbeV5513Tests.cs" />
+    <Compile Include="IntegrationProbeV5514Tests.cs" />
+    <Compile Include="IntegrationProbeV5515Tests.cs" />
+    <Compile Include="IntegrationProbeV5516Tests.cs" />
+    <Compile Include="IntegrationProbeV5517Tests.cs" />
+    <Compile Include="IntegrationProbeV551Tests.cs" />
+    <Compile Include="PumpNetworkProbeTests.cs" />
+    <Compile Include="PumpSwitchTests.cs" />
+        <Compile Include="SmokeV74Tests.cs" /> <!-- v82: сухой смоук 26 сценариев -->
+        <Compile Include="ConvergenceSemanticsTests.cs" /> <!-- v84 (КП2.1-В2): семантика сходимости -->
+        <Compile Include="PsatGateTests.cs" /> <!-- v85 (КП2.1-В8): гейт Psat + extended Antoine -->
+        <Compile Include="NistConstantsGateTests.cs" /> <!-- v86 (В8-наполнение): самопроверка NIST-констант -->
+        <Compile Include="WaterIapwsSaturationTests.cs" /> <!-- v87 (К3): IF97-кривая воды -->
+        <Compile Include="ArmatureConsistencyTests.cs" /> <!-- v88 (Э1-Э3): семантика закрытия арматуры -->
+        <Compile Include="DipprFormTests.cs" /> <!-- v89 (К3): механизм DIPPR 801 -->
+        <Compile Include="ValidatorIndependenceTests.cs" /> <!-- v90 (Э7): независимая диагностика портов -->
+    <Compile Include="SceneCloneTests.cs" />
+    <Compile Include="W20StabilityTests.cs" /> <!-- w20: анти-разнос -->
+    <Compile Include="W19ActivityTrackerTests.cs" /> <!-- w19: трекер активности -->
+    <Compile Include="SensorAlarmTests.cs" />
+    <Compile Include="R37ConvergenceTests.cs" /> <!-- R37: Э13/Э14 -->
+    <Compile Include="R37JacobianTests.cs" /> <!-- R37: Э13/Э14 -->
+    <Compile Include="R38OverflowTests.cs" /> <!-- R38: Э15/Э15b/Э16/Э17 + Э12-усиление -->
+    <Compile Include="HenGoldenTests.cs" /> <!-- Сп1 (TASK_6): golden-эталоны сетчатой, 3 сцены × 3 уровня -->
+    <Compile Include="PinchMappingTests.cs" /> <!-- Сп2 (TASK_10): маппинг импорта, шкала 5/10%, карточка целей -->
+    <Compile Include="WorkspaceTabTests.cs" /> <!-- Сп3 (TASK_13): сериализация UiActiveTab, дефолты старых проектов, кольцо журнала, текстовый отчёт -->
+    <!-- r57-ФИКС-3 (QA, перенос из недоставленной правки r56): файлы созданы в r54/r55, но НЕ были
+         включены в csproj — 5 тестов (агрегация Э12, вода через ТО) не выполнялись в прогоне.
+         После включения полный счёт: 520 → 525 тестов. -->
+    <Compile Include="E12AggTests.cs" /> <!-- r54 (TASK_16): агрегация Э12-сообщений ≤1/60 подряд-тиков -->
+    <Compile Include="IntegrationProbeT17Tests.cs" />
+    <Compile Include="R57Block2Tests.cs" />
+    <Compile Include="R57KernelEditorTests.cs" />
+    <Compile Include="R57KlicheImportTests.cs" /> <!-- R57 (ТЗ сверка 1): импорт клешё на реконструированном xlsx заказчика --> <!-- R57 (ТЗ Блок 2): ядро V1 (идентичность) + Undo/Redo + буфер обмена --> <!-- R57 (ТЗ Блок 2): эталоны ТО CP≠, метрика дисбаланса, перелив, инерция ТО --> <!-- r55 (TASK_17): вода через ТО — водяной слой с первого тика -->
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="3.119.4" /> <!-- v2.3-w10: эталоны Skia в песочнице -->
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BUDcad_2.2\BUDcad_2.2.csproj" />
+  </ItemGroup>
+
+  <!-- Сп1 (TASK_6, §3.4): golden-эталоны сетчатой — копируются в выходной каталог -->
+  <ItemGroup>
+    <Content Include="Etalons/Hen/**/*.*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+</Project>
+
+
+=== ФАЙЛ: BUDcadMethodEditor/BUDcadMethodEditor.csproj ===
+
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <RootNamespace>TechScheme.MethodEditor</RootNamespace>
+    <AssemblyName>BUDcadMethodEditor</AssemblyName>
+    <Version>1.0.0</Version>
+    <LangVersion>latest</LangVersion>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- v58 (п.120, Т6): общая модель .bmethod — единый источник с BUDcad (править только здесь) -->
+    <Compile Include="..\BUDcad_2.2\BMethodModel.cs" />
+    <!-- v82 (Р.19): partial-файлы BMethodLoader — единый источник с BUDcad -->
+    <Compile Include="..\BUDcad_2.2\BMethodLoader.Validator.cs" />
+    <Compile Include="..\BUDcad_2.2\BMethodLoader.Compiler.cs" />
+    <Compile Include="..\BUDcad_2.2\BMethodLoader.Io.cs" />
+  </ItemGroup>
+
+</Project>
+
+
+
+// ===== HydraulicEngine.cs: ВЫРЕЗАННЫЕ КЛАССЫ NetworkSpec и NetworkDynState (целиком) =====
+
+class NetworkSpec
+    {
+        public List<NetworkNodeSpec> Nodes = new List<NetworkNodeSpec>();
+        public List<NetworkEdgeSpec> Edges = new List<NetworkEdgeSpec>();
+        public Dictionary<string, int> KeyIndex = new Dictionary<string, int>();
+
+    }
+
+class NetworkDynState
+    {
+        public double[] R; public double[] ZetaArm; public double[] ZetaEq; public double[] Density;
+        public bool[] IsClosed; public double[] GasInvLimitQ; public bool[] GasInvAtA;
+        public double[] WeirQPot; public int[] WeirSign; // R38 (В.3)
+        // R39-2 (Р-10): PsatPa — Psat среды трубы (Па); Unprimed — книга прайма (разрыв сифона).
+        public double[] PsatPa; public bool[] Unprimed;
+        public bool[] IsBoundary; public double[] BoundaryP; public double[] Temperature;
+        public double[] CapacityM3PerBar; // R40-3 (A5): живая ёмкость узлов — обновляется каждый тик (Refresh)
+        /// <summary>v65 (п.106, этап 3): живой состав узлов (ссылки на массивы — refresh
+        /// перезаписывает ссылку, клон состояния не копирует содержимое).</summary>
+        public double[][] MoleFractions;
+
+        public static NetworkDynState From(NetworkSpec spec)
+        {
+            var d = new NetworkDynState();
+            int ne = spec.Edges.Count;
+            d.R = new double[ne]; d.ZetaArm = new double[ne]; d.ZetaEq = new double[ne]; d.Density = new double[ne];
+            d.IsClosed = new bool[ne]; d.GasInvLimitQ = new double[ne]; d.GasInvAtA = new bool[ne];
+            d.WeirQPot = new double[ne]; d.WeirSign = new int[ne]; // R38 (В.3)
+            d.PsatPa = new double[ne]; d.Unprimed = new bool[ne]; // R39-2 (Р-10)
+            for (int i = 0; i < ne; i++)
+            {
+                var e = spec.Edges[i];
+                d.R[i] = e.R; d.ZetaArm[i] = e.ZetaArm; d.ZetaEq[i] = e.ZetaEq; d.Density[i] = e.Density;
+                d.IsClosed[i] = e.IsClosed; d.GasInvLimitQ[i] = e.GasInvLimitQ; d.GasInvAtA[i] = e.GasInvAtA;
+                d.PsatPa[i] = e.PsatPa; d.Unprimed[i] = e.Unprimed;
+            }
+            int nn = spec.Nodes.Count;
+            d.IsBoundary = new bool[nn]; d.BoundaryP = new double[nn]; d.Temperature = new double[nn];
+            d.CapacityM3PerBar = new double[nn]; // R40-3 (A5)
+            d.MoleFractions = new double[nn][];
+            for (int i = 0; i < nn; i++)
+            {
+                var s = spec.Nodes[i];
+                d.IsBoundary[i] = s.IsBoundary; d.BoundaryP[i] = s.BoundaryP; d.Temperature[i] = s.Temperature;
+                d.MoleFractions[i] = s.MoleFractions;
+                d.CapacityM3PerBar[i] = s.CapacityM3PerBar; // R40-3 (A5): стартовое значение — от BuildNetwork-спеки
+            }
+            return d;
+        }
+
+        public static NetworkDynState From(List<NetworkNodeSpec> nodes, List<NetworkEdgeSpec> edges)
+        {
+            return From(new NetworkSpec { Nodes = nodes, Edges = edges, KeyIndex = new Dictionary<string, int>() });
+        }
+
+        public NetworkDynState Clone()
+        {
+            var d = (NetworkDynState)MemberwiseClone();
+            d.R = (double[])R.Clone(); d.ZetaArm = (double[])ZetaArm.Clone(); d.ZetaEq = (double[])ZetaEq.Clone();
+            d.Density = (double[])Density.Clone(); d.IsClosed = (bool[])IsClosed.Clone();
+            d.GasInvLimitQ = (double[])GasInvLimitQ.Clone(); d.GasInvAtA = (bool[])GasInvAtA.Clone();
+            d.WeirQPot = (double[])WeirQPot.Clone(); d.WeirSign = (int[])WeirSign.Clone(); // R38 (В.3)
+            d.PsatPa = (double[])PsatPa.Clone(); d.Unprimed = (bool[])Unprimed.Clone(); // R39-2 (Р-10)
+            d.IsBoundary = (bool[])IsBoundary.Clone(); d.BoundaryP = (double[])BoundaryP.Clone(); d.Temperature = (double[])Temperature.Clone();
+            if (CapacityM3PerBar != null) d.CapacityM3PerBar = (double[])CapacityM3PerBar.Clone(); // R40-3 (A5)
+            if (MoleFractions != null) d.MoleFractions = (double[][])MoleFractions.Clone();
+            return d;
+        }
+    }
+
+
+// ===== HydraulicEngine.cs: ФРАГМЕНТ ВОКРУГ KernelFactory (точка вызова ядра) =====
+
+ Лог Димы 18.11: реверс Труба-69 до
+        /// 14144 м3/ч после закрытия входа; скачки 62<->748. Кламп не даёт тику прожить
+        /// нефизичный расход; детектор ANOM использует тот же порог 10000.</summary>
+        public double QClampM3h = 10000.0;
+
+        /// <summary>R57-6 (ТЗ-Блок 2, «настраиваемый коэффициент теплопередачи UA печи»):
+        /// приведённые коэффициенты теплоотдачи зон печи (Вт/(м²·К)). По умолчанию равны
+        /// прежним зашитым константам FurnaceEngine.H_RAD_W_M2K / H_CONV_W_M2K — поведение
+        /// существующих проектов не меняется; редактируются в настройках расчёта.</summary>
+        /// <summary>R57-7 (ТЗ-Блок 2, «сменяемое ядро»): имя расчётного ядра (KernelFactory).
+        /// «V1» — по умолчанию (текущий решатель); «V2» — после реализации этапа 4 плана.</summary>
+        public string KernelName = KernelFactory.DefaultKernel;
+
+        public double FurnaceHRadWm2K = FurnaceEngine.H_RAD_W_M2K;
+        public double FurnaceHConvWm2K = FurnaceEngine.H_CONV_W_M2K;
+
+        /// <summary>
+        /// Ёмкостная динамика давлений C·dP/dt (Спринт 2б). v55.16 (реестр п.107, решение
+        /// владельца подтверждено 21:28 13.11): ВКЛ ПО УМОЛЧАНИЮ — «ёмкость должна быть
+        /// ёмкостью»; режим без накопления среды — осознанный выбор галочкой в настройках
+        /// расчёта. 12 эталонов, не задававших DynamicCapacity явно, адаптированы под прежнюю
+        /// семантику (false явно); старые проекты — миграция при загрузке (HydraulicsData.MigrateLegacy).
+        /// </summary>
+        public bool DynamicCapacity = true;
+        /// <summary>Шаг тика, с (устанавливается SimulateTick; 1 тик = 1 реальная секунда).</summary>
+        public double TimeStepSeconds = 1.0;
+
+        /// <summary>v70 (реестр п.27, B8): флаг PR-модели — В СНАПШОТЕ НАСТРОЕК ТИКА.
+        /// Горячий путь тика читает settings.UsePR, а не статическую FlashEngine.PreferPR;
+        /// статика остаётся только как дефолт вне тика (UI-вызовы) — основа будущей
+        /// многопоточности без гонок мутации глобального флага.</summar
