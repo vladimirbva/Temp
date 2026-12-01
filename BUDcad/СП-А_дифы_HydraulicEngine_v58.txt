@@ -1,0 +1,134 @@
+СП-А — ДИФЫ ДЛЯ ВНЕСЕНИЯ В BUDcad_2.2/HydraulicEngine.cs (v58.1/v58.2)
+Дата: 02.12.2026 01:21 · Источник: принятые дифы TASK_23 (ZAI, с правками А1/А2 из TASK_24)
+База: сборка 2.3.0-r58 (дамп «код 58.txt», эталон ассистента идентичен).
+Все фрагменты ДОСЛОВНЫЕ. Вносить только блоки ниже, ничего больше в файле не трогать.
+Разборы — по именам/комментариям, номера строк только ориентир (после ваших правок сдвинутся).
+
+==================================================================
+ДИФ 1 — Д-Е-1 «КЛАМП = ОГРАНИЧЕНИЕ ЗАДАЧИ» (блок клампа, ориентир ~2748–2762)
+==================================================================
+OLD:
+                double qClampM3s = Math.Max(0.01, settings.QClampM3h) / 3600.0;
+                foreach (var ei in edgeIdx)
+                {
+                    var eC = res.Edges[ei];
+                    if (eC.Q > qClampM3s)
+                    {
+                        res.Warnings.Add("Q клампирован (анти-разнос): " + eC.ConnName + ": " + (eC.Q * 3600.0).ToString("0.#") + " -> " + settings.QClampM3h.ToString("0.#") + " м3/ч");
+                        eC.Q = qClampM3s;
+                    }
+                    else if (eC.Q < -qClampM3s)
+                    {
+                        res.Warnings.Add("Q клампирован (анти-разнос): " + eC.ConnName + ": " + (eC.Q * 3600.0).ToString("0.#") + " -> " + (-settings.QClampM3h).ToString("0.#") + " м3/ч");
+                        eC.Q = -qClampM3s;
+                    }
+                }
+NEW:
+                double qClampM3s = Math.Max(0.01, settings.QClampM3h) / 3600.0;
+                bool clampLimited = false; var clampedIdx = new HashSet<int>(); var clampSb = new System.Text.StringBuilder();
+                foreach (var ei in edgeIdx)
+                {
+                    var eC = res.Edges[ei];
+                    if (eC.Q > qClampM3s || eC.Q < -qClampM3s)
+                    {
+                        double qOld = eC.Q;
+                        eC.Q = eC.Q > 0 ? qClampM3s : -qClampM3s;
+                        clampLimited = true; clampedIdx.Add(ei);
+                        eC.Dp = Math.Sign(eC.Q) * eC.R * eC.Q * eC.Q / 1e5; // v58.1 (СП-А Д-Е-1.2): пара (Q,ΔP) одного решения
+                        clampSb.Append(eC.ConnName).Append(": ").Append((qOld*3600.0).ToString("0.#",System.Globalization.CultureInfo.InvariantCulture)).Append("->").Append((eC.Q*3600.0).ToString("0.#",System.Globalization.CultureInfo.InvariantCulture)).Append(" м3/ч; ");
+                    }
+                }
+                if (clampLimited)
+                {
+                    allConverged = false; // v58.1 (СП-А Д-Е-1.1)
+                    res.Warnings.Add("Q клампирован (анти-разнос): " + clampSb);
+                    SessionLog.Write("КЛАМП-СВОДКА: " + clampSb + "причина: нефизичный расход (граничный сток ёмкости / перепад), СП-А Д-Е-1.3");
+                }
+
+==================================================================
+ДИФ 2 — Д-Е-1 (продолжение): строка сходимости (~2768)
+==================================================================
+OLD: if (perNodeOk && !allConverged) res.Converged = true;
+NEW: if (perNodeOk && !allConverged && !clampLimited) res.Converged = true; // v58.1 (СП-А Д-Е-1)
+
+==================================================================
+ДИФ 3 — Д-Е-2б: пост-контроль баланса ёмкости в статике — вставить СРАЗУ ПОСЛЕ строки:
+    res.MaxImbalanceRel = anySolvable ? maxImbRel : 0;    (ориентир ~2792)
+==================================================================
+NEW (вставляемый блок):
+            if (!settings.SimMode) // v58.1 (СП-А Д-Е-2б)
+            {
+                foreach (var oCap in objects ?? new List<SceneObject>())
+                {
+                    if (oCap == null || !oCap.IsPhaseSeparator) continue;
+                    double sumQ = 0; bool has = false;
+                    for (int u = 0; u < N; u++) { var hn = res.Nodes[u]; if (hn.ObjId != oCap.Id) continue; has = true;
+                        foreach (var ei in adjacency[u]) { var e = res.Edges[ei]; double qh = e.Q*3600.0; if (e.NodeBKey == hn.Key) sumQ += qh; else if (e.NodeAKey == hn.Key) sumQ -= qh; } }
+                    if (has && Math.Abs(sumQ) > 1.0) { allConverged = false; res.Converged = false; res.Warnings.Add("БАЛАНС ЁМКОСТИ (статика): «" + oCap.Name + "» ΣQ=" + sumQ.ToString("0.#",System.Globalization.CultureInfo.InvariantCulture) + " м3/ч ≠ 0 (СП-А Д-Е-2)"); }
+                }
+            }
+ВАЖНО: clampLimited/clampedIdx из Дифа 1 объявлены внутри блока компоненты —
+их область видимости должна дотягиваться до цикла Dp (Диф 4). Если компилятор
+скажет «не существует в текущем контексте» — вынести оба объявления выше
+(на уровень метода компоненты), логика не меняется.
+
+==================================================================
+ДИФ 4 — Д-Е-1/3: цикл Dp/режима (~2865–2872)
+==================================================================
+OLD:
+                if (a != null && b != null && !double.IsNaN(a.Pressure) && !double.IsNaN(b.Pressure)) e.Dp = a.Pressure - b.Pressure;
+                double v = Math.Abs(e.Q) * 4.0 / (Math.PI * Math.Pow(Math.Max(1e-9, e.Diameter), 2));
+                e.Mode = Math.Abs(e.Q) < 1e-9 ? "застой" : (v < 0.03 ? "ламинарный" : "турбулентный");
+NEW:
+                if (!clampedIdx.Contains(ei)) { if (a != null && b != null && !double.IsNaN(a.Pressure) && !double.IsNaN(b.Pressure)) e.Dp = a.Pressure - b.Pressure; } // v58.1 (Д-Е-1.2)
+                double v = Math.Abs(e.Q) * 4.0 / (Math.PI * Math.Pow(Math.Max(1e-9, e.Diameter), 2));
+                if (v > settings.MaxPipeVelocityMs) { clampLimited = true; allConverged = false; res.Warnings.Add("СКОРОСТЬ ВНЕ ДИАПАЗОНА: " + e.ConnName + " v=" + v.ToString("0.#",System.Globalization.CultureInfo.InvariantCulture) + " м/с"); } // v58.1 (Д-Е-3.2)
+                e.Mode = Math.Abs(e.Q) < 1e-9 ? "застой" : (v < 0.03 ? "ламинарный" : "турбулентный") + " (Re не проверяется)"; // v58.1 (Д-Е-3.3)
+
+==================================================================
+ДИФ 5 — Д-Е-3.2: новое поле HydraulicSettings (класс HydraulicSettings, ориентир ~349)
+==================================================================
+OLD: public double QClampM3h = 10000.0;
+NEW: public double QClampM3h = 10000.0;
+        public double MaxPipeVelocityMs = 10.0; // v58.1 (СП-А Д-Е-3.2)
+
+==================================================================
+ДИФ 6 — Д-Е-3.1 (v58.2, А1): ρ-гейт в PhaseRhoForNozzle (ориентир ~1354–1360).
+Ветка else СОХРАНЕНА (при пустом пара-составе — плотность из общего состава).
+==================================================================
+OLD:
+            if (vapC != null)
+            {
+                double sVap50 = vapC.Sum();
+                if (sVap50 > 1e-9) for (int k50 = 0; k50 < vapC.Length; k50++) vapC[k50] /= sVap50;
+                rhoVap = CalculateVaporDensity(vapC, Math.Max(0.05, o.GasPressure), o.Temperature);
+            }
+            else { var mole = TemperaturePropagator.MoleFromComposition(o); if (mole != null) rhoVap = CalculateDensity(mole, o.Temperature, Math.Max(0.05, o.GasPressure)); }
+NEW:
+            bool gasConfirmed = o.VaporMass > 1e-9 || (o.VaporComposition != null && o.VaporComposition.Sum() > 1e-6 && o.GasPressure > 0.05); // v58.2 (СП-А Д-Е-3.1, А1): гейт только на flash-вызов
+            if (vapC != null && gasConfirmed)
+            {
+                double sVap50 = vapC.Sum();
+                if (sVap50 > 1e-9) for (int k50 = 0; k50 < vapC.Length; k50++) vapC[k50] /= sVap50;
+                rhoVap = CalculateVaporDensity(vapC, Math.Max(0.05, o.GasPressure), o.Temperature);
+            }
+            else if (!gasConfirmed) rhoVap = double.NaN; // v58.2: газ не подтверждён → жидкостная ρ ниже по потоку
+            else { var mole = TemperaturePropagator.MoleFromComposition(o); if (mole != null) rhoVap = CalculateDensity(mole, o.Temperature, Math.Max(0.05, o.GasPressure)); } // v58.2 (А1): else-fallback СОХРАНЁН
+Проверка после вставки: в функции остаётся хвост «if (double.IsNaN(rhoVap)) return rhoLiq;» — НЕ УДАЛЯТЬ.
+
+==================================================================
+ЧТО НЕ ВНОСИТЬ
+==================================================================
+Д-Е-2(а) (внутренние рёбра-связи штуцеров) — НЕ вносить: требует решения владельца
+(рендер/эталоны/Р-1). Д-Е-4 (кромка перелива) — только анализ, без дифа.
+
+==================================================================
+ПОСЛЕ ВНЕСЕНИЯ
+==================================================================
+1. Запустить budcad_r58_build_test.bat (мой, 3 шага) из папки с BUDcad_2.2\ и
+   BUDcad_2.2.Tests\ (в ней уже должны лежать TankStationInvariantTests.cs и
+   BUDcad_2.2.Tests.csproj с ГВР).
+2. Прислать лог. Ожидание: сборка 0 ошибок; всего 546 тестов;
+   6.1 красен (осознанно, до Д-Е-2(а)); 6.2/6.4 зелёные; 6.3 — по факту
+   (если в Диминой подушке подтверждённый газ — может быть красен: тогда
+   это зона настройки гейта, а не дефект дифа).
