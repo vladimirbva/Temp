@@ -1,0 +1,139 @@
+diff --git a/BUDcad_2.2.Tests/AuditFixProbeTests.cs b/BUDcad_2.2.Tests/AuditFixProbeTests.cs
+index 07371a2..c6a7c81 100644
+--- a/BUDcad_2.2.Tests/AuditFixProbeTests.cs
++++ b/BUDcad_2.2.Tests/AuditFixProbeTests.cs
+@@ -120,6 +120,62 @@ namespace TechScheme.Tests
+             Assert.Equal("0 Па", HydraulicFormulas.FormatPressureDrop(0.0));
+             Assert.Equal("—", HydraulicFormulas.FormatPressureDrop(double.NaN));
+         }
++
++        // v61.1 (волна 2): Clone обязан глубоко копировать WaterComposition (v51 был пропущен).
++        // Клон воркера тика и UNDO-снимки не должны делить список водного состава с оригиналом.
++        [Fact]
++        public void V61_1_Clone_WaterComposition_Independent()
++        {
++            if (ComponentLibrary.Items.Count == 0) ComponentLibrary.Load();
++            int iw = 0;
++            for (int i = 0; i < ComponentLibrary.MaxComponents; i++)
++                if (string.Equals(ComponentLibrary.NameAt(i), "Вода", StringComparison.OrdinalIgnoreCase)) { iw = i; break; }
++            var o = new SceneObject { Kind = ObjectKind.Separator, Name = "Клон-Вода" };
++            o.WaterComposition = new List<double>(new double[ComponentLibrary.MaxComponents]);
++            o.WaterComposition[iw] = 0.7;
++            var c = o.Clone();
++            Assert.NotSame(o.WaterComposition, c.WaterComposition); // ссылка НЕ общая
++            c.WaterComposition[iw] = 0.1; // правка клона in-place
++            Assert.Equal(0.7, o.WaterComposition[iw], 12); // оригинал не тронут
++            // null → пустой список (контракт Clone, ревью v13 п.1)
++            o.WaterComposition = null;
++            var c2 = o.Clone();
++            Assert.NotNull(c2.WaterComposition);
++            Assert.Empty(c2.WaterComposition);
++            // сенсорная история для UNDO (keepSensorHistory) — водный состав тоже независим
++            o.WaterComposition = new List<double>(new double[ComponentLibrary.MaxComponents]);
++            o.WaterComposition[iw] = 0.5;
++            var snap = o.Clone(keepSensorHistory: true);
++            snap.WaterComposition[iw] = 0.9;
++            Assert.Equal(0.5, o.WaterComposition[iw], 12);
++        }
++
++        // v61.2 (волна 2): заметка «Метод заменён новой версией» (v62 R4) должна ВЫЖИВАТЬ
++        // после сброса TerminalMethodErrors в ApplyTo — раньше сброс шёл позже и стирал её.
++        [Fact]
++        public void V61_2_TerminalApply_VersionNote_SurvivesErrorsReset()
++        {
++            var t = new SceneObject { Kind = ObjectKind.CalcTerminal, Name = "КТ-метод", TerminalMethodVersion = "1.0", TerminalMethodHash = "oldhash" };
++            t.TerminalMethodErrors.Add("старая ошибка подгрузки");
++            var m = new BMethodManifest
++            {
++                Format = 1, Name = "Метод-2", Version = "2.0",
++                Ports = new List<BMethodPort>
++                {
++                    new BMethodPort { Name = "вх", Direction = "in", Units = "м3/ч", Kind = "Q" },
++                    new BMethodPort { Name = "вых", Direction = "out", Units = "м3/ч", Kind = "Q" }
++                },
++                Exprs = new List<BMethodExpr> { new BMethodExpr { Output = "Q_вых", Expression = "Q_вх" } }
++            };
++            TerminalApply.ApplyTo(t, m, "newhash", "test.bmethod");
++            Assert.Contains(t.TerminalMethodErrors, e => e.Contains("Метод заменён новой версией"));
++            Assert.DoesNotContain(t.TerminalMethodErrors, e => e.Contains("старая ошибка")); // старые ошибки сброшены
++            Assert.Equal("2.0", t.TerminalMethodVersion);
++            // первая подгрузка (oldVer пуст) — заметки о смене НЕТ, список пуст
++            var t2 = new SceneObject { Kind = ObjectKind.CalcTerminal, Name = "КТ-новый" };
++            TerminalApply.ApplyTo(t2, m, "newhash", "test.bmethod");
++            Assert.DoesNotContain(t2.TerminalMethodErrors, e => e.Contains("Метод заменён"));
++        }
+     }
+ 
+     // =====================================================================
+diff --git a/BUDcad_2.2/PropertyCache.cs b/BUDcad_2.2/PropertyCache.cs
+index 643bed8..9b4d237 100644
+--- a/BUDcad_2.2/PropertyCache.cs
++++ b/BUDcad_2.2/PropertyCache.cs
+@@ -13,7 +13,8 @@ namespace TechScheme
+     /// а вызывается он из циклов распространения температуры — сотни раз за тик.
+     /// С кэшем дорогой флеш выполняется один раз на уникальную комбинацию.
+     ///
+-    /// Ключ: FNV-1a хэш состава (компоненты округлены до 1e-4) + T [0.1 °C] + P [0.01 бар].
++    /// Ключ: FNV-1a хэш состава (компоненты округлены до 1e-6 — v61.3: комментарий приведён
++    /// в соответствие с кодом Key: Math.Round(x, 6); прежний текст обещал 1e-4) + T [0.1 °C] + P [0.01 бар].
+     /// Хранение: LRU (LinkedList + Dictionary), ёмкость задана константой.
+     /// Потокобезопасно (lock): расчёт идёт в одном фоновом воркере, но стационарный
+     /// расчёт может выполняться параллельно с тиком.
+@@ -88,9 +89,10 @@ namespace TechScheme
+         }
+ 
+         /// <summary>
+-        /// Ключ кэша: хэш состава (округление до 1e-4), T округлённая до 0.1 °C,
+-        /// P округлённое до 0.01 бар. Состав НЕ нормируется перед хэшированием —
+-        /// вызывающий код (Propagate) всегда работает с нормированными массивами.
++        /// Ключ кэша: хэш состава (округление до 1e-6 — v61.3: было заявлено 1e-4, код всегда
++        /// округлял до 6 знаков), T округлённая до 0.1 °C, P округлённое до 0.01 бар.
++        /// Состав НЕ нормируется перед хэшированием — вызывающий код (Propagate) всегда
++        /// работает с нормированными массивами.
+         /// </summary>
+         public static long Key(double[] moleFractions, double tC, double pBar, bool? usePR = null)
+         {
+diff --git a/BUDcad_2.2/SceneObject.cs b/BUDcad_2.2/SceneObject.cs
+index 7aba6f3..77db62b 100644
+--- a/BUDcad_2.2/SceneObject.cs
++++ b/BUDcad_2.2/SceneObject.cs
+@@ -665,6 +665,14 @@ namespace TechScheme
+             copy.RelaxedValue = this.RelaxedValue;
+             copy.VaporComposition = this.VaporComposition != null ? new List<double>(this.VaporComposition) : new List<double>();
+             copy.LiquidComposition = this.LiquidComposition != null ? new List<double>(this.LiquidComposition) : new List<double>();
++            // v61.1 (волна 2): WaterComposition (v51) был ПРОПУЩЕН в глубокой копии — клон делит
++            // список водного состава с оригиналом (MemberwiseClone копирует ссылку). Воркер тика
++            // (MainForm:986 Objects.Select(o => o.Clone())) и UNDO-снимки получают общую ссылку:
++            // любая правка водного состава клона in-place мутировала бы живую сцену/снимок.
++            // Сейчас запись идёт заменой списка (TemperaturePropagator:1606), поэтому дефект
++            // латентный — но контракт Clone («копия не делит списки с оригиналом», ревью v17 У1.4)
++            // нарушен. Эталон V61_1_Clone_WaterComposition_Independent.
++            copy.WaterComposition = this.WaterComposition != null ? new List<double>(this.WaterComposition) : new List<double>();
+             // Null-guard'ы (ревью v13 п.1): повреждённый JSON может дать null в коллекциях — Clone не должен падать
+             copy.Nozzles = this.Nozzles != null ? this.Nozzles.Where(n => n != null).Select(n => n.Clone()).ToList() : new List<Nozzle>();
+             copy.Reactions = this.Reactions != null
+diff --git a/BUDcad_2.2/TerminalApply.cs b/BUDcad_2.2/TerminalApply.cs
+index 0d71780..f9e5083 100644
+--- a/BUDcad_2.2/TerminalApply.cs
++++ b/BUDcad_2.2/TerminalApply.cs
+@@ -100,6 +100,11 @@ namespace TechScheme
+             // v62 (R2): при смене метода сбрасываем память секантного регулятора расхода
+             if (oldVer62 != (t.TerminalMethodVersion ?? "")) TerminalEngine.ClearQCtrl(t.Id);
+             t.TerminalMethodStatus = "загружен · " + m.Name + " v" + m.Version;
++            // v61.2 (волна 2): сброс списка ошибок ПЕРЕД заметкой о смене версии. Раньше заметка
++            // добавлялась в СТАРЫЙ список, а сброс ниже (после TerminalMethodExprs) стирал её —
++            // пользователь не видел «Метод заменён новой версией» (v62 R4 терялся молча).
++            // Эталон V61_2_TerminalApply_VersionNote_SurvivesErrorsReset.
++            t.TerminalMethodErrors = new List<string>();
+             if (!string.IsNullOrEmpty(oldVer62) && oldVer62 != (m.Version ?? ""))
+                 t.TerminalMethodErrors.Add("Метод заменён новой версией: v" + oldVer62 + " → v" + (m.Version ?? "?") + ". Переопределения параметров экземпляра сохранены, отсутствующие в новом методе — удалены.");
+             t.TerminalLabel = string.IsNullOrEmpty(m.Visual?.Label) ? m.Name : m.Visual.Label;
+@@ -117,7 +122,7 @@ namespace TechScheme
+                 .Where(x => x != null)
+                 .Select(x => new BMethodExpr { Output = x.Output ?? "", Expression = x.Expression ?? "", Comment = x.Comment ?? "" })
+                 .ToList();
+-            t.TerminalMethodErrors = new List<string>();
++            // v61.2: сброс TerminalMethodErrors перенесён ВЫШЕ (до заметки о смене версии)
+             // v60 (п.120, полный Т3): величины портов — стартовые (P/T объекта, Q=0)
+             t.TerminalPortValues = t.TerminalPorts.Select(p => new TerminalPortValue { PortName = p.Name, P = Math.Max(0.05, t.Pressure), T = t.Temperature, Q = 0.0 }).ToList();
+             t.TerminalReverseAlarm = false;
